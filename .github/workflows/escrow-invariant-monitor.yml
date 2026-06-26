@@ -1,0 +1,64 @@
+name: Escrow Invariant Monitor
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC, per issue #13. Tuneable from the cron string.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-invariant:
+    name: Check escrow balance invariant
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-soroban-cli
+
+      - name: Install soroban-cli
+        run: |
+          if ! command -v soroban >/dev/null 2>&1; then
+            cargo install soroban-cli --locked
+          fi
+
+      - name: Register monitoring identity
+        env:
+          ESCROW_SOURCE_SECRET: ${{ secrets.ESCROW_SOURCE_SECRET }}
+          ESCROW_NETWORK: ${{ secrets.ESCROW_NETWORK }}
+        run: |
+          if [ -z "${ESCROW_SOURCE_SECRET:-}" ] || [ -z "${ESCROW_NETWORK:-}" ]; then
+            echo "secrets ESCROW_SOURCE_SECRET and ESCROW_NETWORK are required" >&2
+            exit 2
+          fi
+          soroban network use "${ESCROW_NETWORK}" || true
+          soroban keys add monitor --secret-key <<<"${ESCROW_SOURCE_SECRET}"
+
+      - name: Run invariant check
+        env:
+          ESCROW_CONTRACT_ID: ${{ secrets.ESCROW_CONTRACT_ID }}
+          ESCROW_NETWORK: ${{ secrets.ESCROW_NETWORK }}
+          ESCROW_SOURCE: monitor
+          ESCROW_TOKENS: ${{ secrets.ESCROW_TOKENS }}
+        run: bash scripts/check-escrow-invariant.sh
