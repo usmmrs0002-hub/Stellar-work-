@@ -660,6 +660,8 @@ impl EscrowContract {
         resolution: DisputeResolution,
         signers: Vec<Address>,
     ) {
+        require_not_paused(&e);
+
         // Gated behind the dispute resolution committee (issue #14): at least
         // `threshold` distinct committee members must co-sign this call. A
         // single key — even the admin's — can no longer redirect escrowed funds.
@@ -8228,10 +8230,9 @@ mod test {
     }
 
     #[test]
-    fn resolve_dispute_works_while_paused() {
+    #[should_panic(expected = \"Error(Contract, #24)\")]
+    fn resolve_dispute_paused_reverts() {
         let (env, client, admin, user, freelancer, native_token) = setup();
-        let token_client = token::Client::new(&env, &native_token);
-        let pre_balance = token_client.balance(&user);
         let job_id = client.post_job(
             &user,
             &1_000_000i128,
@@ -8248,8 +8249,6 @@ mod test {
             &DisputeResolution { client_bps: 10_000 },
             &client.get_dispute_resolvers(),
         );
-        assert_eq!(token_client.balance(&user), pre_balance);
-        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
     }
 
     #[test]
