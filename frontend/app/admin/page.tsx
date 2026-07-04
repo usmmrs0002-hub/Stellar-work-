@@ -3,13 +3,17 @@
 import {
   cancelOperation,
   executeOperation,
+  extendJobTtl,
   getFees,
-  getJob,
   getJobCount,
+  getJobsBatch,
   getNativeToken,
   getOperation,
   getProposalsCount,
   getTimelockDelay,
+  getContractState,
+  pauseContract,
+  unpauseContract,
   proposeOperation,
   withdrawFees,
 } from "@/lib/contract";
@@ -85,6 +89,9 @@ export default function AdminPage() {
   const [error, setError] = useState<string | null>(null);
   const [withdrawing, setWithdrawing] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [contractState, setContractState] = useState<string>("Active");
+  const [pausing, setPausing] = useState(false);
+  const [unpausing, setUnpausing] = useState(false);
 
   // Governance state
   const [timelockDelay, setTimelockDelay] = useState<number>(3600);
@@ -103,6 +110,9 @@ export default function AdminPage() {
     setError(null);
     setSuccessMessage(null);
     try {
+      const state = await getContractState();
+      setContractState(state);
+
       const token = await getNativeToken();
       setNativeToken(token);
 
@@ -111,11 +121,31 @@ export default function AdminPage() {
 
       const count = await getJobCount();
       const fetched: Array<{ id: number; job: Job }> = [];
-      for (let id = 1; id <= count; id += 1) {
-        const job = await getJob(String(id));
-        if (job) fetched.push({ id, job });
+      const BATCH_SIZE = 50;
+      const batchPromises: Promise<Job[]>[] = [];
+      for (let start = 1; start <= count; start += BATCH_SIZE) {
+        const size = Math.min(BATCH_SIZE, count - start + 1);
+        batchPromises.push(getJobsBatch(start, size));
+      }
+      const batchResults = await Promise.all(batchPromises);
+      for (let b = 0; b < batchResults.length; b++) {
+        const batchStart = b * BATCH_SIZE + 1;
+        batchResults[b].forEach((job, index) => {
+          fetched.push({ id: batchStart + index, job });
+        });
       }
       setJobs(fetched);
+      if (fetched.length > 0) {
+        const ids = fetched.map((j) => j.id);
+        const run = async () => {
+          for (let i = 0; i < ids.length; i += 5) {
+            await Promise.all(
+              ids.slice(i, i + 5).map((id) => extendJobTtl(walletAddress, String(id)).catch(() => undefined)),
+            );
+          }
+        };
+        void run();
+      }
 
       const envAdmin = process.env.NEXT_PUBLIC_ADMIN_ADDRESS;
       if (envAdmin) {
@@ -191,6 +221,50 @@ export default function AdminPage() {
       }
     } finally {
       setWithdrawing(false);
+    }
+  };
+
+  const handlePause = async () => {
+    if (!wallet) return;
+    setPausing(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      await pauseContract(wallet);
+      setContractState("Paused");
+      setSuccessMessage("Contract paused. Only fund recovery and admin operations are allowed.");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Pause failed.";
+      if (msg.includes("Unauthorized") || msg.includes("#2")) {
+        setIsAdmin(false);
+        setError("Unauthorized: your wallet is not the contract admin.");
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setPausing(false);
+    }
+  };
+
+  const handleUnpause = async () => {
+    if (!wallet) return;
+    setUnpausing(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      await unpauseContract(wallet);
+      setContractState("Active");
+      setSuccessMessage("Contract unpaused. Normal operation resumed.");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Unpause failed.";
+      if (msg.includes("Unauthorized") || msg.includes("#2")) {
+        setIsAdmin(false);
+        setError("Unauthorized: your wallet is not the contract admin.");
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setUnpausing(false);
     }
   };
 
@@ -338,6 +412,41 @@ export default function AdminPage() {
               {successMessage}
             </p>
           )}
+
+          <SectionCard title="Circuit Breaker">
+            <div className="mt-2 flex items-center gap-4">
+              <div>
+                <p className="text-xs text-slate-500">Contract State</p>
+                <p
+                  className={`text-lg font-bold ${
+                    contractState === "Paused" ? "text-red-600" : "text-green-600"
+                  }`}
+                >
+                  {contractState}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  disabled={pausing || contractState === "Paused" || !isAdmin}
+                  onClick={handlePause}
+                  className="rounded-md bg-red-700 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {pausing ? "Pausing..." : "Pause"}
+                </button>
+                <button
+                  disabled={unpausing || contractState === "Active" || !isAdmin}
+                  onClick={handleUnpause}
+                  className="rounded-md bg-green-700 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {unpausing ? "Unpausing..." : "Unpause"}
+                </button>
+              </div>
+            </div>
+            <p className="mt-2 text-xs text-slate-400">
+              When paused, only fund-recovery (cancel, enforce deadline, mutual cancel),
+              dispute resolution, and admin operations are permitted.
+            </p>
+          </SectionCard>
 
           <SectionCard title="Platform Fees">
             <p className="mt-2 flex min-w-0 items-baseline gap-2 text-3xl font-bold">

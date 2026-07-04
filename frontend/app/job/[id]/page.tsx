@@ -5,7 +5,7 @@ import InfoTooltip from "@/components/InfoTooltip";
 import LoadingState from "@/components/LoadingState";
 import { useToast } from "@/components/ToastProvider";
 import StatusPill from "@/components/StatusPill";
-import { acceptJob, approveWork, cancelJob, enforceDeadline, getJob, submitWork } from "@/lib/contract";
+import { acceptJob, approveWork, cancelJob, enforceDeadline, extendJobTtl, getJob, submitWork } from "@/lib/contract";
 import { formatDeadline, toXlm } from "@/lib/format";
 import { getExplorerTxUrl } from "@/lib/stellar";
 import { resolveDescription } from "@/lib/storage";
@@ -46,6 +46,9 @@ export default function JobDetailPage() {
     try {
       const data = await getJob(id);
       setJob(data);
+      if (data && wallet) {
+        extendJobTtl(wallet, id).catch(() => undefined);
+      }
       if (!data) {
         setError("Job not found.");
       }
@@ -130,8 +133,12 @@ export default function JobDetailPage() {
       if (result.hash) {
         setLatestTxHash(result.hash);
       }
-      await load();
       showSuccess(successMessage);
+      try {
+        await load();
+      } catch {
+        // refresh failed — action succeeded; UI will update on next load
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : "Transaction failed.";
       setError(message);
