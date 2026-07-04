@@ -440,6 +440,15 @@ function getActions(
     if (job.status === "InProgress") {
       actions.push({ label: "Submit Work", fn: () => submitWork(wallet, jobId) });
     }
+    const deadlineNum = Number(job.deadline);
+    const deadlinePassed = deadlineNum > 0 && deadlineNum < Math.floor(Date.now() / 1000);
+    if (
+      (job.status === "InProgress" || job.status === "SubmittedForReview") &&
+      job.deadline !== "0" &&
+      deadlinePassed
+    ) {
+      actions.push({ label: "Claim after Deadline", fn: () => enforceDeadline(wallet, jobId) });
+    }
   }
 
   return actions;

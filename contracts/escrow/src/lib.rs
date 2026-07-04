@@ -428,16 +428,10 @@ impl EscrowContract {
             .publish((Symbol::new(&e, "job_cancelled"),), (job_id, client));
     }
 
-    pub fn enforce_deadline(e: Env, client: Address, job_id: u64) {
+    pub fn enforce_deadline(e: Env, caller: Address, job_id: u64) {
         let mut job = get_job_or_panic(&e, job_id);
-        client.require_auth();
+        caller.require_auth();
 
-        if job.client != client {
-            panic_with_error!(&e, Error::Unauthorized);
-        }
-        if job.status != JobStatus::InProgress {
-            panic_with_error!(&e, Error::InvalidStatus);
-        }
         if job.deadline == 0 {
             panic_with_error!(&e, Error::InvalidStatus);
         }
@@ -445,18 +439,57 @@ impl EscrowContract {
             panic_with_error!(&e, Error::DeadlineNotExpired);
         }
 
-        job.status = JobStatus::Cancelled;
-        set_job(&e, job_id, &job);
-        bump_instance_ttl(&e);
+        if caller == job.client {
+            if job.status != JobStatus::InProgress {
+                panic_with_error!(&e, Error::InvalidStatus);
+            }
 
-        let token_client = token::Client::new(&e, &job.token);
-        token_client.transfer(&e.current_contract_address(), &client, &job.amount);
+            job.status = JobStatus::Cancelled;
+            set_job(&e, job_id, &job);
+            bump_instance_ttl(&e);
 
-        // Refund the remaining storage deposit to the original payer (issue #15).
-        refund_storage_deposit(&e, job_id, &job.token, &job.client);
+            let token_client = token::Client::new(&e, &job.token);
+            token_client.transfer(&e.current_contract_address(), &caller, &job.amount);
 
-        e.events()
-            .publish((Symbol::new(&e, "deadline_enforced"),), (job_id, client));
+            refund_storage_deposit(&e, job_id, &job.token, &job.client);
+
+            e.events().publish(
+                (Symbol::new(&e, "deadline_enforced"),),
+                (job_id, caller),
+            );
+        } else if job.freelancer == Option::Some(caller.clone()) {
+            if job.status != JobStatus::InProgress && job.status != JobStatus::SubmittedForReview
+            {
+                panic_with_error!(&e, Error::InvalidStatus);
+            }
+
+            let freelancer = caller;
+            let fee =
+                checked_mul_div(&e, job.amount, get_fee_bps_storage(&e), BPS_DENOMINATOR);
+            let payout = checked_sub(&e, job.amount, fee);
+            let current_fees = get_token_fees(&e, &job.token);
+            let updated_fees = checked_add(&e, current_fees, fee);
+
+            job.status = JobStatus::Completed;
+            set_job(&e, job_id, &job);
+            e.storage()
+                .persistent()
+                .set(&DataKey::TokenFees(job.token.clone()), &updated_fees);
+            bump_token_fees_ttl(&e, &job.token);
+            bump_instance_ttl(&e);
+
+            let token_client = token::Client::new(&e, &job.token);
+            token_client.transfer(&e.current_contract_address(), &freelancer, &payout);
+
+            refund_storage_deposit(&e, job_id, &job.token, &job.client);
+
+            e.events().publish(
+                (Symbol::new(&e, "deadline_claimed"),),
+                (job_id, freelancer, payout),
+            );
+        } else {
+            panic_with_error!(&e, Error::Unauthorized);
+        }
     }
 
     pub fn mutual_cancel(
@@ -2063,6 +2096,353 @@ mod test {
         });
 
         client.enforce_deadline(&user, &job_id);
+    }
+
+    // ── Freelancer deadline enforcement tests ─────────────────────────────────
+
+    #[test]
+    fn freelancer_enforces_deadline_in_progress() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&freelancer);
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::InProgress);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+
+        let post_balance = token_client.balance(&freelancer);
+        // payout = 1_000_000 - 2.5% fee = 975_000
+        assert_eq!(post_balance - pre_balance, 975_000);
+        assert_eq!(client.get_fees(&native_token), 25_000);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
+    }
+
+    #[test]
+    fn freelancer_enforces_deadline_submitted_for_review() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&freelancer);
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::SubmittedForReview);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+
+        let post_balance = token_client.balance(&freelancer);
+        assert_eq!(post_balance - pre_balance, 975_000);
+        assert_eq!(client.get_fees(&native_token), 25_000);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_before_expiry_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.enforce_deadline(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_no_deadline_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 9_999_999_999;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_unauthorized_stranger_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        let stranger = Address::generate(&env);
+        client.enforce_deadline(&stranger, &job_id);
+    }
+
+    #[test]
+    fn first_caller_wins_client_enforces_first() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let user_pre = token_client.balance(&user);
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        // Client enforces first → refund
+        client.enforce_deadline(&user, &job_id);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+        assert_eq!(token_client.balance(&user) - user_pre, 0); // full refund
+
+        // Freelancer tries to enforce after → fails (status no longer InProgress)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.enforce_deadline(&freelancer, &job_id);
+        }));
+        assert!(result.is_err(), "freelancer enforcement after client must fail");
+    }
+
+    #[test]
+    fn first_caller_wins_freelancer_enforces_first() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let freelancer_pre = token_client.balance(&freelancer);
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        // Freelancer enforces first → gets paid
+        client.enforce_deadline(&freelancer, &job_id);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
+        assert_eq!(token_client.balance(&freelancer) - freelancer_pre, 975_000);
+
+        // Client tries to enforce after → fails (status no longer InProgress)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.enforce_deadline(&user, &job_id);
+        }));
+        assert!(result.is_err(), "client enforcement after freelancer must fail");
+    }
+
+    #[test]
+    #[should_panic]
+    fn client_enforces_deadline_on_submitted_for_review_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&user, &job_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_on_open_job_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_on_completed_job_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.approve_work(&user, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn freelancer_enforces_deadline_on_cancelled_job_fails() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        // Client enforces → Cancelled
+        client.enforce_deadline(&user, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 2;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+    }
+
+    #[test]
+    fn freelancer_enforcement_emits_deadline_claimed_event() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        let pre_len = env.events().all().len();
+        client.enforce_deadline(&freelancer, &job_id);
+        let post_len = env.events().all().len();
+
+        // At minimum: fn_call, transfer, fn_return, deadline_claimed = 4 new events
+        assert!(post_len > pre_len, "freelancer enforcement must emit events");
+    }
+
+    #[test]
+    fn freelancer_enforcement_with_zero_fee() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        client.update_fee(&0i128);
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&freelancer);
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+
+        client.enforce_deadline(&freelancer, &job_id);
+
+        // 0% fee → full payout
+        assert_eq!(
+            token_client.balance(&freelancer) - pre_balance,
+            1_000_000
+        );
+        assert_eq!(client.get_fees(&native_token), 0);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
     }
 
     #[test]

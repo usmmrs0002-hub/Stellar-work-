@@ -48,7 +48,8 @@ The following event topics are currently used in the contract:
 | `job_approved` | Work was approved | `approve_work` function |
 | `job_rejected` | Work was rejected | `reject_work` function |
 | `job_cancelled` | A job was cancelled | `cancel_job` function |
-| `deadline_enforced` | A deadline was enforced | `enforce_deadline` function |
+| `deadline_enforced` | Client enforced deadline (refund) | `enforce_deadline` (client path) |
+| `deadline_claimed` | Freelancer claimed payment after deadline | `enforce_deadline` (freelancer path) |
 | `job_disputed` | A dispute was raised | `raise_dispute` function |
 | `dispute_resolved` | A dispute was resolved | `resolve_dispute` function |
 | `admin_transferred` | Admin was transferred | `transfer_admin` function |

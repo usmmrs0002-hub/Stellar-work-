@@ -13,7 +13,7 @@ This document provides a quick reference for the `EscrowContract` methods, expec
 | `approve_work` | `client: Address`, `job_id: u64` | Job status is `SubmittedForReview`, caller is client | Client approves work. Funds (minus fee) are released to freelancer. Status becomes `Completed`. |
 | `reject_work` | `client: Address`, `job_id: u64` | Job status is `SubmittedForReview`, caller is client, `revision_count < 3` | Client requests revisions. Status returns to `InProgress`. |
 | `cancel_job` | `client: Address`, `job_id: u64` | Job status is `Open`, caller is client | Client cancels the job and gets a refund. Status becomes `Cancelled`. |
-| `enforce_deadline`| `client: Address`, `job_id: u64` | Job status is `InProgress`, caller is client, `deadline` passed | Client cancels job after deadline. Status becomes `Cancelled`. |
+| `enforce_deadline`| `caller: Address`, `job_id: u64` | **Client path:** status is `InProgress`, caller is client. **Freelancer path:** status is `InProgress` or `SubmittedForReview`, caller is assigned freelancer. `deadline` must be set and passed for both paths. | Client cancels job after deadline (refund). Freelancer claims payment (minus fee) after deadline. Status becomes `Cancelled` (client) or `Completed` (freelancer). |
 
 ## Dispute Resolution
 
