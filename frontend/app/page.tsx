@@ -654,7 +654,11 @@ export default function HomePage() {
                         if (result.hash) {
                           setLatestTxHash(result.hash);
                         }
-                        await refresh();
+                        try {
+                          await refresh();
+                        } catch {
+                          // refresh failed — action succeeded; UI will update on next load
+                        }
                       } catch (e) {
                         setError(
                           e instanceof Error

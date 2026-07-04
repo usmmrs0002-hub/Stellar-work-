@@ -13,7 +13,7 @@ import {
   type DisputeStatus,
   type EligibleJob,
 } from "@/lib/disputes-loader";
-import { raiseDispute as contractRaiseDispute } from "@/lib/contract";
+import { raiseDispute as contractRaiseDispute, resolveDispute } from "@/lib/contract";
 
 type Role = "client" | "freelancer" | "admin";
 
@@ -583,15 +583,9 @@ export default function DisputesPage() {
     const dispute = disputes.find(d => d.id === id);
     if (!dispute) return;
 
-    // Determine winner based on clientShare
-    // In the current contract, resolveDispute takes a winner address (not a split)
-    // We'll use the address that gets > 50% of the funds
-    const winnerAddress = clientShare > 50 ? dispute.client : dispute.freelancer;
+    const clientBps = Math.round(clientShare * 100);
+    await resolveDispute(dispute.jobId, clientBps);
 
-    const { resolveDispute } = await import("@/lib/contract");
-    await resolveDispute(dispute.jobId, winnerAddress);
-
-    // Update local state to reflect the resolution
     setDisputes(prev =>
       prev.map(d =>
         d.id === id

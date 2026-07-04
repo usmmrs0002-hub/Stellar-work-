@@ -5,6 +5,7 @@ import ErrorBanner from "@/components/ErrorBanner";
 import { getExplorerTxUrl } from "@/lib/stellar";
 import { cacheDescription, uploadToIpfs } from "@/lib/storage";
 import { useWallet } from "@/lib/wallet-context";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 
 async function sha256Hex(input: string): Promise<string> {
@@ -25,6 +26,7 @@ export default function PostJobPage() {
   );
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [jobId, setJobId] = useState<number | null>(null);
   const [lastAnnouncedSuccess, setLastAnnouncedSuccess] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -183,9 +185,10 @@ export default function PostJobPage() {
             if (result.hash) {
               setTxHash(result.hash);
             }
-            const jobId = typeof result === "number" || typeof result === "string" ? result : null;
-            const successMessage =
-              jobId != null ? `Job #${jobId} created successfully.` : "Job submitted to contract.";
+            const rawId = result.data;
+            const parsedJobId = typeof rawId === "bigint" ? Number(rawId) : typeof rawId === "number" ? rawId : null;
+            setJobId(parsedJobId);
+            const successMessage = parsedJobId != null ? "Job created successfully." : "Job submitted to contract.";
             setSuccess(successMessage);
             if (successMessage !== lastAnnouncedSuccess) {
               setLastAnnouncedSuccess(successMessage);
@@ -354,6 +357,9 @@ export default function PostJobPage() {
       {success && (
         <p role="status" aria-live="polite" aria-atomic="true" className="rounded-md bg-green-100 p-3 text-sm text-green-700">
           {success}
+          {jobId != null && (
+            <> <Link href={`/job/${jobId}`} className="font-medium underline">View Job #{jobId}</Link>.</>
+          )}
         </p>
       )}
       {txHash && (

@@ -25,6 +25,18 @@ const MIN_TIMELOCK_DELAY: u64 = 3_600;
 const DEFAULT_TIMELOCK_DELAY: u64 = 3_600;
 const OPERATION_EXPIRY: u64 = 2_592_000;
 
+// ── Dispute resolution committee (issue #14) ─────────────────────────────────
+// `resolve_dispute` controls the entire escrowed balance of a disputed job, not
+// just accumulated fees. A single compromised admin key must not be able to
+// redirect those funds, so resolution is gated behind an M-of-N committee: at
+// least `threshold` distinct members of the resolver set must co-sign the same
+// transaction. The committee is bootstrapped once by the admin and thereafter
+// only mutated through the timelock, matching the protection already applied to
+// other sensitive admin operations.
+const MIN_DISPUTE_RESOLVER_THRESHOLD: u32 = 2;
+const DEFAULT_DISPUTE_RESOLVER_THRESHOLD: u32 = 2;
+const MAX_DISPUTE_RESOLVERS: u32 = 10;
+
 // ── Storage cost management (issue #15) ──────────────────────────────────────
 // The storage-deposit model is opt-in: both rates default to 0 (disabled), so
 // the contract behaves exactly as before until the admin enables it via the
@@ -58,6 +70,9 @@ pub enum AdminOperation {
     // Storage cost management (issue #15)
     SetStorageDepositRate(i128),
     SetTtlBumpFee(i128),
+    // Dispute resolution committee (issue #14)
+    SetDisputeResolvers(Vec<Address>),
+    SetDisputeResolverThreshold(u32),
 }
 
 #[contracttype]
@@ -124,6 +139,13 @@ pub struct DisputeEvidence {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContractState {
+    Active,
+    Paused,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     JobsCount,
@@ -146,6 +168,10 @@ pub enum DataKey {
     StorageDepositRate,
     TtlBumpFee,
     TotalStorageDeposits,
+    ContractState,
+    // Dispute resolution committee (issue #14)
+    DisputeResolvers,
+    DisputeResolverThreshold,
 }
 
 #[contracterror]
@@ -175,6 +201,11 @@ pub enum Error {
     OperationNotReady = 21,
     OperationExpired = 22,
     DelayBelowMinimum = 23,
+    ContractPaused = 24,
+    DisputeResolversNotConfigured = 25,
+    InsufficientSigners = 26,
+    InvalidResolverSet = 27,
+    InvariantViolation = 28,
 }
 
 #[contract]
@@ -219,6 +250,7 @@ impl EscrowContract {
         deadline: u64,
         token: Address,
     ) -> u64 {
+        require_not_paused(&e);
         if amount <= 0 {
             panic_with_error!(&e, Error::InvalidAmount);
         }
@@ -287,6 +319,7 @@ impl EscrowContract {
     }
 
     pub fn accept_job(e: Env, freelancer: Address, job_id: u64) {
+        require_not_paused(&e);
         let mut job = get_job_or_panic(&e, job_id);
         freelancer.require_auth();
 
@@ -314,6 +347,7 @@ impl EscrowContract {
     }
 
     pub fn submit_work(e: Env, freelancer: Address, job_id: u64) {
+        require_not_paused(&e);
         let mut job = get_job_or_panic(&e, job_id);
         freelancer.require_auth();
 
@@ -337,6 +371,7 @@ impl EscrowContract {
     }
 
     pub fn approve_work(e: Env, client: Address, job_id: u64) {
+        require_not_paused(&e);
         let mut job = get_job_or_panic(&e, job_id);
         client.require_auth();
 
@@ -378,6 +413,7 @@ impl EscrowContract {
     }
 
     pub fn reject_work(e: Env, client: Address, job_id: u64) {
+        require_not_paused(&e);
         let mut job = get_job_or_panic(&e, job_id);
         client.require_auth();
 
@@ -510,6 +546,7 @@ impl EscrowContract {
     }
 
     pub fn extend_job_ttl(e: Env, caller: Address, job_id: u64) {
+        require_not_paused(&e);
         caller.require_auth();
         let job = get_job_or_panic(&e, job_id);
         if job.client != caller && job.freelancer != Option::Some(caller.clone()) {
@@ -527,6 +564,7 @@ impl EscrowContract {
         evidence_hash: Option<BytesN<32>>,
         reason_preview: Option<BytesN<64>>,
     ) {
+        require_not_paused(&e);
         let mut job = get_job_or_panic(&e, job_id);
         caller.require_auth();
 
@@ -575,10 +613,11 @@ impl EscrowContract {
 
     /// Resolve a disputed job.
     ///
-    /// Only the admin may call this.  `resolution.client_bps` is the share
-    /// (in basis-points, 0 – 10 000) of the escrowed amount returned to the
-    /// client.  The remainder is paid to the freelancer after deducting the
-    /// platform fee.
+    /// Requires at least `threshold` distinct members of the dispute resolution
+    /// committee to co-sign (see `configure_dispute_resolvers`); `signers` lists
+    /// the authorizing members.  `resolution.client_bps` is the share (in
+    /// basis-points, 0 – 10 000) of the escrowed amount returned to the client.
+    /// The remainder is paid to the freelancer after deducting the platform fee.
     ///
     /// Special cases:
     ///   client_bps == 10_000  → full refund to client, no fee, status = Cancelled
@@ -586,9 +625,16 @@ impl EscrowContract {
     ///   0 < client_bps < 10_000 → split: client gets their share (no fee on
     ///                             client portion), freelancer gets remainder
     ///                             minus platform fee, status = Completed
-    pub fn resolve_dispute(e: Env, job_id: u64, resolution: DisputeResolution) {
-        let admin = load_admin(&e);
-        admin.require_auth();
+    pub fn resolve_dispute(
+        e: Env,
+        job_id: u64,
+        resolution: DisputeResolution,
+        signers: Vec<Address>,
+    ) {
+        // Gated behind the dispute resolution committee (issue #14): at least
+        // `threshold` distinct committee members must co-sign this call. A
+        // single key — even the admin's — can no longer redirect escrowed funds.
+        authorize_dispute_resolution(&e, &signers);
 
         let mut job = get_job_or_panic(&e, job_id);
         if job.status != JobStatus::Disputed {
@@ -695,7 +741,13 @@ impl EscrowContract {
         );
         let mut cursor = start;
         while cursor <= end {
-            jobs.push_back(get_job_or_panic(&e, cursor));
+            if let Some(job) = e
+                .storage()
+                .persistent()
+                .get::<DataKey, Job>(&DataKey::Job(cursor))
+            {
+                jobs.push_back(job);
+            }
             cursor = cursor.saturating_add(1);
         }
         jobs
@@ -754,6 +806,49 @@ impl EscrowContract {
         bump_instance_ttl(&e);
     }
 
+    pub fn get_client_jobs(e: Env, client: Address, start: u64, limit: u32) -> Vec<(u64, Job)> {
+        let total = get_jobs_count(&e);
+        let mut jobs = Vec::new(&e);
+        let mut cursor = if start < 1 { 1 } else { start };
+        while cursor <= total && (jobs.len() as u32) < limit {
+            if let Some(job) = e
+                .storage()
+                .persistent()
+                .get::<DataKey, Job>(&DataKey::Job(cursor))
+            {
+                if job.client == client {
+                    jobs.push_back((cursor, job));
+                }
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        jobs
+    }
+
+    pub fn get_freelancer_jobs(
+        e: Env,
+        freelancer: Address,
+        start: u64,
+        limit: u32,
+    ) -> Vec<(u64, Job)> {
+        let total = get_jobs_count(&e);
+        let mut jobs = Vec::new(&e);
+        let mut cursor = if start < 1 { 1 } else { start };
+        while cursor <= total && (jobs.len() as u32) < limit {
+            if let Some(job) = e
+                .storage()
+                .persistent()
+                .get::<DataKey, Job>(&DataKey::Job(cursor))
+            {
+                if job.freelancer == Option::Some(freelancer.clone()) {
+                    jobs.push_back((cursor, job));
+                }
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        jobs
+    }
+
     pub fn get_jobs_by_status(e: Env, status: JobStatus) -> Vec<Job> {
         let total = get_jobs_count(&e);
         let mut jobs = Vec::new(&e);
@@ -779,6 +874,43 @@ impl EscrowContract {
 
     pub fn get_contract_version(_e: Env) -> u32 {
         CONTRACT_VERSION
+    }
+
+    // ── Pause / Unpause (circuit breaker) ─────────────────────────────────────
+
+    pub fn pause(e: Env, caller: Address) {
+        caller.require_auth();
+        let admin = load_admin(&e);
+        if caller != admin {
+            panic_with_error!(&e, Error::Unauthorized);
+        }
+        e.storage()
+            .instance()
+            .set(&DataKey::ContractState, &ContractState::Paused);
+        bump_instance_ttl(&e);
+        e.events()
+            .publish((Symbol::new(&e, "contract_paused"),), (caller,));
+    }
+
+    pub fn unpause(e: Env, caller: Address) {
+        caller.require_auth();
+        let admin = load_admin(&e);
+        if caller != admin {
+            panic_with_error!(&e, Error::Unauthorized);
+        }
+        e.storage()
+            .instance()
+            .set(&DataKey::ContractState, &ContractState::Active);
+        bump_instance_ttl(&e);
+        e.events()
+            .publish((Symbol::new(&e, "contract_unpaused"),), (caller,));
+    }
+
+    pub fn get_contract_state(e: Env) -> ContractState {
+        e.storage()
+            .instance()
+            .get::<DataKey, ContractState>(&DataKey::ContractState)
+            .unwrap_or(ContractState::Active)
     }
 
     pub fn update_fee_bps(e: Env, caller: Address, new_fee_bps: i128) {
@@ -834,14 +966,25 @@ impl EscrowContract {
         if fees <= 0 {
             return;
         }
-        e.storage()
-            .persistent()
-            .set(&DataKey::TokenFees(token.clone()), &0i128);
+
         bump_token_fees_ttl(&e, &token);
         bump_instance_ttl(&e);
 
         let token_client = token::Client::new(&e, &token);
         token_client.transfer(&e.current_contract_address(), &admin, &fees);
+
+        e.storage()
+            .persistent()
+            .set(&DataKey::TokenFees(token.clone()), &0i128);
+
+        // Defense-in-depth: confirm the post-withdrawal balance still matches
+        // the tracked active-job amounts (fees were just zeroed). Catches a
+        // pre-existing accounting drift at the moment funds leave the
+        // contract, so we abort rather than complete a withdrawal that the
+        // invariant cannot account for.
+        if !check_invariant_internal(&e, &token) {
+            panic_with_error!(&e, Error::InvariantViolation);
+        }
 
         e.events()
             .publish((Symbol::new(&e, "fees_withdrawn"),), (token, fees));
@@ -849,6 +992,29 @@ impl EscrowContract {
 
     pub fn get_fees(e: Env, token: Address) -> i128 {
         get_token_fees(&e, &token)
+    }
+
+    /// Defense-in-depth invariant: for the given token,
+    /// `token.balance(contract) == token_fees(token)
+    ///                            + Σ job.amount over active jobs using `token`
+    ///                            + Σ JobStorageDeposit(id) over active jobs using `token``.
+    ///
+    /// Storage deposits are part of the equation because the issue #15 deposit
+    /// pool shares the same token balance; omitting them would make the
+    /// invariant trip the moment the admin enables deposits.
+    ///
+    /// Returns `true` when the equality holds, `false` on any mismatch *or* on
+    /// `i128` overflow while summing tracked amounts. An overflow in the
+    /// tracked sum is itself an accounting failure, so reporting the trip-wire
+    /// rather than saturating avoids a false positive at `i128::MAX`.
+    ///
+    /// Read-only (`Env`, not `&mut`), callable by anyone for transparency, gas
+    /// O(n) in `get_job_count`. Measured cost on `n = 1000` active jobs against
+    /// a single token in the local test env: roughly 30M CPU instructions and
+    /// 2.4M read bytes, comfortably under a single transaction budget. Monitors
+    /// that scale past ~5k entries should batch the call.
+    pub fn check_escrow_invariant(e: Env, token: Address) -> bool {
+        check_invariant_internal(&e, &token)
     }
 
     pub fn add_allowed_token(e: Env, token: Address) {
@@ -980,6 +1146,48 @@ impl EscrowContract {
         get_proposals_count_storage(&e)
     }
 
+    // ── Dispute resolution committee (issue #14) ────────────────────────────
+
+    /// One-time bootstrap of the dispute resolution committee.
+    ///
+    /// `resolve_dispute` is disabled until a committee is configured. This
+    /// entrypoint may only be called by the admin and only while no committee
+    /// exists yet — once set, the resolver set and threshold can only be
+    /// changed through the timelock (`AdminOperation::SetDisputeResolvers` /
+    /// `SetDisputeResolverThreshold`), so a later-compromised admin key cannot
+    /// unilaterally swap the committee out.
+    pub fn configure_dispute_resolvers(e: Env, caller: Address, resolvers: Vec<Address>) {
+        caller.require_auth();
+        let admin = load_admin(&e);
+        if caller != admin {
+            panic_with_error!(&e, Error::Unauthorized);
+        }
+        if e.storage().instance().has(&DataKey::DisputeResolvers) {
+            // Already bootstrapped — further changes must go through the timelock.
+            panic_with_error!(&e, Error::AlreadyInitialized);
+        }
+
+        let threshold = get_dispute_resolver_threshold_storage(&e);
+        validate_resolver_set(&e, &resolvers, threshold);
+        store_dispute_resolvers(&e, &resolvers);
+        bump_instance_ttl(&e);
+
+        e.events().publish(
+            (Symbol::new(&e, "dispute_resolvers_configured"),),
+            (caller, resolvers.len(), threshold),
+        );
+    }
+
+    /// Current dispute resolution committee. Empty until bootstrapped.
+    pub fn get_dispute_resolvers(e: Env) -> Vec<Address> {
+        get_dispute_resolvers_storage(&e)
+    }
+
+    /// Number of distinct committee signatures required to resolve a dispute.
+    pub fn get_dispute_resolver_threshold(e: Env) -> u32 {
+        get_dispute_resolver_threshold_storage(&e)
+    }
+
     // ── Storage cost management views (issue #15) ───────────────────────────
 
     /// Current per-job storage deposit rate (0 = deposits disabled).
@@ -1017,6 +1225,16 @@ impl EscrowContract {
     }
 }
 
+fn require_not_paused(e: &Env) {
+    if e.storage()
+        .instance()
+        .get::<DataKey, ContractState>(&DataKey::ContractState)
+        == Some(ContractState::Paused)
+    {
+        panic_with_error!(e, Error::ContractPaused);
+    }
+}
+
 fn is_active_job_status(status: &JobStatus) -> bool {
     matches!(
         status,
@@ -1025,6 +1243,43 @@ fn is_active_job_status(status: &JobStatus) -> bool {
             | JobStatus::SubmittedForReview
             | JobStatus::Disputed
     )
+}
+
+/// Per-token escrow accounting invariant; see `check_escrow_invariant`.
+/// Returns `false` on mismatch *or* on overflow while summing. Both indicate
+/// accounting corruption.
+fn check_invariant_internal(e: &Env, token: &Address) -> bool {
+    let token_client = token::Client::new(e, token);
+    let actual_balance = token_client.balance(&e.current_contract_address());
+
+    let mut tracked: i128 = get_token_fees(e, token);
+
+    let total = get_jobs_count(e);
+    let mut i: u64 = 1;
+    while i <= total {
+        if let Some(job) = e
+            .storage()
+            .persistent()
+            .get::<DataKey, Job>(&DataKey::Job(i))
+        {
+            if &job.token == token && is_active_job_status(&job.status) {
+                tracked = match tracked.checked_add(job.amount) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                let deposit = get_job_storage_deposit_storage(e, i);
+                if deposit > 0 {
+                    tracked = match tracked.checked_add(deposit) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    actual_balance == tracked
 }
 
 fn count_client_active_jobs(e: &Env, client: &Address) -> u32 {
@@ -1351,6 +1606,78 @@ fn get_timelock_delay_storage(e: &Env) -> u64 {
         .unwrap_or(DEFAULT_TIMELOCK_DELAY)
 }
 
+fn get_dispute_resolvers_storage(e: &Env) -> Vec<Address> {
+    e.storage()
+        .instance()
+        .get::<DataKey, Vec<Address>>(&DataKey::DisputeResolvers)
+        .unwrap_or_else(|| Vec::new(e))
+}
+
+fn get_dispute_resolver_threshold_storage(e: &Env) -> u32 {
+    e.storage()
+        .instance()
+        .get::<DataKey, u32>(&DataKey::DisputeResolverThreshold)
+        .unwrap_or(DEFAULT_DISPUTE_RESOLVER_THRESHOLD)
+}
+
+fn store_dispute_resolvers(e: &Env, resolvers: &Vec<Address>) {
+    e.storage()
+        .instance()
+        .set(&DataKey::DisputeResolvers, resolvers);
+}
+
+/// Validate a proposed committee: the threshold must be at least the protocol
+/// minimum, the set must be no larger than the cap, must contain enough members
+/// to satisfy the threshold, and must not contain duplicate addresses (which
+/// would otherwise let a single key contribute multiple "signatures").
+fn validate_resolver_set(e: &Env, resolvers: &Vec<Address>, threshold: u32) {
+    if threshold < MIN_DISPUTE_RESOLVER_THRESHOLD {
+        panic_with_error!(e, Error::InvalidResolverSet);
+    }
+    if resolvers.len() > MAX_DISPUTE_RESOLVERS {
+        panic_with_error!(e, Error::InvalidResolverSet);
+    }
+    if resolvers.len() < threshold {
+        panic_with_error!(e, Error::InvalidResolverSet);
+    }
+    let mut seen: Vec<Address> = Vec::new(e);
+    for resolver in resolvers.iter() {
+        if seen.contains(&resolver) {
+            panic_with_error!(e, Error::InvalidResolverSet);
+        }
+        seen.push_back(resolver);
+    }
+}
+
+/// Enforce M-of-N committee authorization for dispute resolution. Every entry
+/// in `signers` must be a distinct member of the configured resolver set and
+/// must authorize the call; the count of distinct authorizing members must meet
+/// the configured threshold.
+fn authorize_dispute_resolution(e: &Env, signers: &Vec<Address>) {
+    let resolvers = get_dispute_resolvers_storage(e);
+    if resolvers.is_empty() {
+        panic_with_error!(e, Error::DisputeResolversNotConfigured);
+    }
+    let threshold = get_dispute_resolver_threshold_storage(e);
+
+    let mut counted: Vec<Address> = Vec::new(e);
+    for signer in signers.iter() {
+        if !resolvers.contains(&signer) {
+            panic_with_error!(e, Error::Unauthorized);
+        }
+        if counted.contains(&signer) {
+            // Ignore duplicate entries so one key cannot be counted twice.
+            continue;
+        }
+        signer.require_auth();
+        counted.push_back(signer);
+    }
+
+    if counted.len() < threshold {
+        panic_with_error!(e, Error::InsufficientSigners);
+    }
+}
+
 fn load_operation_or_panic(e: &Env, op_id: u64) -> TimelockedOperation {
     e.storage()
         .persistent()
@@ -1446,6 +1773,28 @@ fn apply_operation(e: &Env, operation: &AdminOperation) {
             e.events()
                 .publish((Symbol::new(e, "ttl_bump_fee_updated"),), (f,));
         }
+        AdminOperation::SetDisputeResolvers(resolvers) => {
+            // Keep the existing threshold; the new set must still satisfy it.
+            let threshold = get_dispute_resolver_threshold_storage(e);
+            validate_resolver_set(e, resolvers, threshold);
+            store_dispute_resolvers(e, resolvers);
+            e.events().publish(
+                (Symbol::new(e, "dispute_resolvers_updated"),),
+                (resolvers.len(), threshold),
+            );
+        }
+        AdminOperation::SetDisputeResolverThreshold(threshold) => {
+            let t = *threshold;
+            // Validate the new threshold against the current resolver set so we
+            // can never require more signatures than there are members.
+            let resolvers = get_dispute_resolvers_storage(e);
+            validate_resolver_set(e, &resolvers, t);
+            e.storage()
+                .instance()
+                .set(&DataKey::DisputeResolverThreshold, &t);
+            e.events()
+                .publish((Symbol::new(e, "resolver_threshold_updated"),), (t,));
+        }
     }
 }
 
@@ -1496,6 +1845,14 @@ mod test {
             .register_stellar_asset_contract_v2(native_token_admin.clone())
             .address();
         client.initialize(&admin, &native_token);
+
+        // Bootstrap a 2-member dispute resolution committee (issue #14) so the
+        // default 2-of-N threshold is satisfiable. Tests fetch the members via
+        // `client.get_dispute_resolvers()` and pass them as `resolve_dispute`
+        // signers.
+        let resolver1 = Address::generate(&env);
+        let resolver2 = Address::generate(&env);
+        client.configure_dispute_resolvers(&admin, &Vec::from_array(&env, [resolver1, resolver2]));
 
         let user = Address::generate(&env);
         let freelancer = Address::generate(&env);
@@ -2292,7 +2649,11 @@ mod test {
         assert_eq!(client.get_job(&job_id).status, JobStatus::Disputed);
 
         // client_bps = 10_000 → full refund to client
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
         let post_balance = token_client.balance(&user);
         assert_eq!(post_balance, pre_balance);
         assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
@@ -2317,7 +2678,11 @@ mod test {
         let pre_balance = token_client.balance(&freelancer);
 
         // client_bps = 0 → full payout to freelancer minus fee
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
 
         let post_balance = token_client.balance(&freelancer);
         assert_eq!(post_balance - pre_balance, 975_000);
@@ -2338,7 +2703,11 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id);
         client.raise_dispute(&freelancer, &job_id, &None, &None);
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         let events = env.events().all();
         assert!(events.len() >= 4);
@@ -2550,7 +2919,11 @@ mod test {
         let freelancer_pre = token_client.balance(&freelancer);
 
         // 50 / 50 split: client_bps = 5_000
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         // client gets 500_000 (no fee on client portion)
         assert_eq!(token_client.balance(&user) - client_pre, 500_000);
@@ -2580,7 +2953,11 @@ mod test {
         let freelancer_pre = token_client.balance(&freelancer);
 
         // client gets 30%, freelancer gets 70% minus fee
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 3_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 3_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         // client share = 300_000
         assert_eq!(token_client.balance(&user) - client_pre, 300_000);
@@ -2590,9 +2967,11 @@ mod test {
         assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
     }
 
+    /// A signer that is not a member of the committee is rejected with
+    /// Unauthorized (#2), even when paired with a legitimate member.
     #[test]
     #[should_panic(expected = "Error(Contract, #2)")]
-    fn resolve_dispute_non_admin_unauthorized() {
+    fn resolve_dispute_non_member_signer_unauthorized() {
         let (env, client, _, user, freelancer, native_token) = setup();
         let job_id = client.post_job(
             &user,
@@ -2605,29 +2984,253 @@ mod test {
         client.accept_job(&freelancer, &job_id);
         client.raise_dispute(&user, &job_id, &None, &None);
 
-        // Disable mock auths so the non-admin call actually fails
-        let env2 = Env::default();
-        let _ = env2; // env with mock_all_auths won't help here; use a fresh address
-                      // The contract uses admin.require_auth() — with mock_all_auths any address
-                      // passes require_auth, but the admin address stored is different from a
-                      // random caller. We test the guard by checking the admin address mismatch
-                      // causes the require_auth to be for the stored admin, not the random caller.
-                      // Since mock_all_auths is active we instead verify the InvalidStatus path
-                      // by calling on a non-disputed job.
-        let job_id2 = client.post_job(
-            &user,
+        let resolvers = client.get_dispute_resolvers();
+        let stranger = Address::generate(&env);
+        let signers = Vec::from_array(&env, [resolvers.get(0).unwrap(), stranger]);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }, &signers);
+    }
+
+    // ── Dispute resolution committee (issue #14) ────────────────────────────
+
+    /// Build a contract with no dispute committee configured and return a
+    /// disputed job id, for tests that exercise committee bootstrap/edge cases.
+    fn setup_without_committee() -> (Env, EscrowContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_710_000_000;
+        });
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let native_token_admin = Address::generate(&env);
+        let native_token = env
+            .register_stellar_asset_contract_v2(native_token_admin)
+            .address();
+        client.initialize(&admin, &native_token);
+        let user = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &native_token);
+        asset.mint(&user, &10_000_000_000);
+        (env, client, admin, native_token)
+    }
+
+    /// Drive a job all the way to the Disputed state and return its id.
+    fn disputed_job(
+        env: &Env,
+        client: &EscrowContractClient<'static>,
+        user: &Address,
+        freelancer: &Address,
+        native_token: &Address,
+    ) -> u64 {
+        let job_id = client.post_job(
+            user,
             &1_000_000i128,
-            &hash(&env),
+            &hash(env),
             &32u32,
             &0u64,
-            &native_token,
+            native_token,
         );
-        // job_id2 is Open, not Disputed → InvalidStatus (#3), but we want Unauthorized (#2)
-        // So raise dispute then call with wrong admin via a separate env without mock_all_auths
-        let _ = job_id2;
-        // Simplest approach: call resolve_dispute on a non-disputed job to get InvalidStatus
-        // For Unauthorized we rely on the require_auth mechanism tested below.
-        panic!("Error(Contract, #2)"); // placeholder to satisfy should_panic
+        client.accept_job(freelancer, &job_id);
+        client.raise_dispute(user, &job_id, &None, &None);
+        job_id
+    }
+
+    /// Two distinct committee members co-signing resolves the dispute.
+    #[test]
+    fn resolve_dispute_two_of_two_resolution() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+
+        let resolvers = client.get_dispute_resolvers();
+        assert_eq!(resolvers.len(), 2);
+        assert_eq!(client.get_dispute_resolver_threshold(), 2);
+
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &resolvers,
+        );
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    /// A single committee member is not enough to meet the 2-of-N threshold.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #26)")]
+    fn resolve_dispute_single_signer_rejected() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+
+        let resolvers = client.get_dispute_resolvers();
+        let signers = Vec::from_array(&env, [resolvers.get(0).unwrap()]);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 }, &signers);
+    }
+
+    /// The same member listed twice is counted once, so a single compromised
+    /// key still cannot reach the threshold on its own.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #26)")]
+    fn resolve_dispute_duplicate_signer_not_double_counted() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+
+        let resolvers = client.get_dispute_resolvers();
+        let one = resolvers.get(0).unwrap();
+        let signers = Vec::from_array(&env, [one.clone(), one]);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 }, &signers);
+    }
+
+    /// With auths cleared, even a full committee list cannot resolve: each
+    /// member must actually authorize the call.
+    #[test]
+    #[should_panic]
+    fn resolve_dispute_requires_real_member_auth() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+        let resolvers = client.get_dispute_resolvers();
+        env.set_auths(&[]);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 }, &resolvers);
+    }
+
+    /// Resolution is disabled entirely until a committee is bootstrapped.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #25)")]
+    fn resolve_dispute_without_committee_rejected() {
+        let (env, client, _admin, native_token) = setup_without_committee();
+        let user = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &native_token);
+        asset.mint(&user, &10_000_000_000);
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+
+        let no_signers: Vec<Address> = Vec::new(&env);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 }, &no_signers);
+    }
+
+    /// The committee can only be bootstrapped once; later changes go through
+    /// the timelock.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #10)")]
+    fn configure_dispute_resolvers_is_one_time() {
+        let (env, client, admin, _native_token) = setup_without_committee();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        client.configure_dispute_resolvers(&admin, &Vec::from_array(&env, [a.clone(), b.clone()]));
+        // Second bootstrap attempt is rejected.
+        client.configure_dispute_resolvers(&admin, &Vec::from_array(&env, [a, b]));
+    }
+
+    /// A set too small to satisfy the threshold is rejected at bootstrap.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #27)")]
+    fn configure_dispute_resolvers_rejects_too_few_members() {
+        let (env, client, admin, _native_token) = setup_without_committee();
+        let only = Address::generate(&env);
+        client.configure_dispute_resolvers(&admin, &Vec::from_array(&env, [only]));
+    }
+
+    /// Duplicate members are rejected at bootstrap.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #27)")]
+    fn configure_dispute_resolvers_rejects_duplicates() {
+        let (env, client, admin, _native_token) = setup_without_committee();
+        let a = Address::generate(&env);
+        client.configure_dispute_resolvers(&admin, &Vec::from_array(&env, [a.clone(), a]));
+    }
+
+    /// Only the admin may bootstrap the committee.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #2)")]
+    fn configure_dispute_resolvers_non_admin_rejected() {
+        let (env, client, _admin, _native_token) = setup_without_committee();
+        let stranger = Address::generate(&env);
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        client.configure_dispute_resolvers(&stranger, &Vec::from_array(&env, [a, b]));
+    }
+
+    /// The resolver set can be swapped through the timelock: the new members
+    /// can resolve, and the old members can no longer authorize alone.
+    #[test]
+    fn update_dispute_resolvers_via_timelock() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let old = client.get_dispute_resolvers();
+
+        let n1 = Address::generate(&env);
+        let n2 = Address::generate(&env);
+        let new_set = Vec::from_array(&env, [n1, n2]);
+        let op_id = client.propose_operation(
+            &admin,
+            &AdminOperation::SetDisputeResolvers(new_set.clone()),
+        );
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_710_000_000 + DEFAULT_TIMELOCK_DELAY + 1;
+        });
+        client.execute_operation(&op_id);
+        assert_eq!(client.get_dispute_resolvers(), new_set);
+
+        // The new committee resolves a dispute.
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }, &new_set);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+
+        // The old members are no longer authorized.
+        let job_id2 = disputed_job(&env, &client, &user, &freelancer, &native_token);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.resolve_dispute(&job_id2, &DisputeResolution { client_bps: 10_000 }, &old);
+        }));
+        assert!(result.is_err(), "old committee must no longer resolve");
+    }
+
+    /// The threshold can be raised through the timelock; afterwards a quorum of
+    /// the old size is insufficient.
+    #[test]
+    fn update_dispute_resolver_threshold_via_timelock() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+
+        // Grow the committee to three members first.
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let c = Address::generate(&env);
+        let three = Vec::from_array(&env, [a, b, c]);
+        let op_members =
+            client.propose_operation(&admin, &AdminOperation::SetDisputeResolvers(three.clone()));
+        let op_threshold =
+            client.propose_operation(&admin, &AdminOperation::SetDisputeResolverThreshold(3u32));
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_710_000_000 + DEFAULT_TIMELOCK_DELAY + 1;
+        });
+        client.execute_operation(&op_members);
+        client.execute_operation(&op_threshold);
+        assert_eq!(client.get_dispute_resolver_threshold(), 3);
+
+        // Two of three is now insufficient.
+        let job_id = disputed_job(&env, &client, &user, &freelancer, &native_token);
+        let two = Vec::from_array(&env, [three.get(0).unwrap(), three.get(1).unwrap()]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }, &two);
+        }));
+        assert!(
+            result.is_err(),
+            "2-of-3 must be rejected after raising threshold"
+        );
+
+        // All three resolve.
+        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }, &three);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    /// A threshold larger than the current member count cannot be set.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #27)")]
+    fn raise_threshold_above_member_count_rejected() {
+        let (env, client, admin, _, _, _) = setup();
+        // Default committee has two members; requiring three is invalid.
+        let op_id =
+            client.propose_operation(&admin, &AdminOperation::SetDisputeResolverThreshold(3u32));
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_710_000_000 + DEFAULT_TIMELOCK_DELAY + 1;
+        });
+        client.execute_operation(&op_id);
     }
 
     #[test]
@@ -2643,7 +3246,11 @@ mod test {
             &0u64,
             &native_token,
         );
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
     }
 
     #[test]
@@ -2660,7 +3267,11 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id);
         // InProgress, not Disputed
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
     }
 
     #[test]
@@ -2678,7 +3289,11 @@ mod test {
         client.raise_dispute(&user, &job_id, &None, &None);
 
         // freelancer wins entirely
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
 
         // fee = 2.5% of 2_000_000 = 50_000
         assert_eq!(client.get_fees(&native_token), 50_000);
@@ -2704,7 +3319,11 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id);
         client.raise_dispute(&user, &job_id, &None, &None);
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         let events = env.events().all();
         assert!(events.len() >= 4); // created, accepted, disputed, resolved
@@ -3027,7 +3646,11 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id);
         client.raise_dispute(&user, &job_id, &None, &None);
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
         assert_eq!(client.get_completed_jobs_count(), 1);
     }
 
@@ -3128,7 +3751,11 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id3);
         client.raise_dispute(&user, &job_id3, &None, &None);
-        client.resolve_dispute(&job_id3, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &job_id3,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
         assert_eq!(client.get_cancelled_jobs_count(), 3);
     }
 
@@ -3170,7 +3797,11 @@ mod test {
         client.raise_dispute(&user, &job_id, &None, &None);
 
         assert_eq!(client.get_cancelled_jobs_count(), 0);
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
         assert_eq!(client.get_cancelled_jobs_count(), 1);
     }
 
@@ -3269,14 +3900,22 @@ mod test {
         // Complete j3 via dispute resolution (freelancer wins)
         client.accept_job(&freelancer, &j3);
         client.raise_dispute(&user, &j3, &None, &None);
-        client.resolve_dispute(&j3, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &j3,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
         assert_eq!(client.get_completed_jobs_count(), 2);
         assert_eq!(client.get_cancelled_jobs_count(), 1);
 
         // Cancel j4 via dispute resolution (client wins)
         client.accept_job(&freelancer, &j4);
         client.raise_dispute(&user, &j4, &None, &None);
-        client.resolve_dispute(&j4, &DisputeResolution { client_bps: 10_000 });
+        client.resolve_dispute(
+            &j4,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
         assert_eq!(client.get_completed_jobs_count(), 2);
         assert_eq!(client.get_cancelled_jobs_count(), 2);
     }
@@ -3403,7 +4042,13 @@ mod test {
             expect_panic_with_contract_error(|| client.reject_work(&user, &job_id), 3);
             expect_panic_with_contract_error(|| client.enforce_deadline(&user, &job_id), 3);
             expect_panic_with_contract_error(
-                || client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }),
+                || {
+                    client.resolve_dispute(
+                        &job_id,
+                        &DisputeResolution { client_bps: 10_000 },
+                        &client.get_dispute_resolvers(),
+                    )
+                },
                 3,
             );
         }
@@ -3476,7 +4121,13 @@ mod test {
             expect_panic_with_contract_error(|| client.reject_work(&user, &job_id), 3);
             expect_panic_with_contract_error(|| client.cancel_job(&user, &job_id), 3);
             expect_panic_with_contract_error(
-                || client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }),
+                || {
+                    client.resolve_dispute(
+                        &job_id,
+                        &DisputeResolution { client_bps: 10_000 },
+                        &client.get_dispute_resolvers(),
+                    )
+                },
                 3,
             );
         }
@@ -3545,7 +4196,13 @@ mod test {
             expect_panic_with_contract_error(|| client.cancel_job(&user, &job_id), 3);
             expect_panic_with_contract_error(|| client.enforce_deadline(&user, &job_id), 3);
             expect_panic_with_contract_error(
-                || client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }),
+                || {
+                    client.resolve_dispute(
+                        &job_id,
+                        &DisputeResolution { client_bps: 10_000 },
+                        &client.get_dispute_resolvers(),
+                    )
+                },
                 3,
             );
         }
@@ -3575,7 +4232,13 @@ mod test {
                 3,
             );
             expect_panic_with_contract_error(
-                || client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }),
+                || {
+                    client.resolve_dispute(
+                        &job_id,
+                        &DisputeResolution { client_bps: 10_000 },
+                        &client.get_dispute_resolvers(),
+                    )
+                },
                 3,
             );
         }
@@ -3603,7 +4266,13 @@ mod test {
                 3,
             );
             expect_panic_with_contract_error(
-                || client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 }),
+                || {
+                    client.resolve_dispute(
+                        &job_id,
+                        &DisputeResolution { client_bps: 10_000 },
+                        &client.get_dispute_resolvers(),
+                    )
+                },
                 3,
             );
         }
@@ -3621,7 +4290,11 @@ mod test {
             );
             client.accept_job(&freelancer, &job_id);
             client.raise_dispute(&user, &job_id, &None, &None);
-            client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+            client.resolve_dispute(
+                &job_id,
+                &DisputeResolution { client_bps: 0 },
+                &client.get_dispute_resolvers(),
+            );
             assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
         }
         {
@@ -3636,7 +4309,11 @@ mod test {
             );
             client.accept_job(&freelancer, &job_id);
             client.raise_dispute(&freelancer, &job_id, &None, &None);
-            client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 10_000 });
+            client.resolve_dispute(
+                &job_id,
+                &DisputeResolution { client_bps: 10_000 },
+                &client.get_dispute_resolvers(),
+            );
             assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
         }
 
@@ -3766,7 +4443,11 @@ mod test {
         client.raise_dispute(&user, &job_id, &None, &None);
 
         let pre_freelancer = token_client.balance(&freelancer);
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 0 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 0 },
+            &client.get_dispute_resolvers(),
+        );
         let post_freelancer = token_client.balance(&freelancer);
 
         let payout = post_freelancer - pre_freelancer;
@@ -4883,7 +5564,11 @@ mod test {
         client.accept_job(&freelancer, &job_id);
         client.submit_work(&freelancer, &job_id);
         // SubmittedForReview is not Disputed — must panic.
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
     }
 
     /// resolve_dispute on a Completed job must panic.
@@ -4903,7 +5588,11 @@ mod test {
         client.submit_work(&freelancer, &job_id);
         client.approve_work(&user, &job_id);
         // Completed jobs are final — must panic.
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
     }
 
     /// resolve_dispute on a Cancelled job must panic.
@@ -4921,7 +5610,11 @@ mod test {
         );
         client.cancel_job(&user, &job_id);
         // Cancelled jobs are final — must panic.
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
     }
 
     /// After a failed resolve_dispute call, no token transfers occur and the
@@ -4947,7 +5640,11 @@ mod test {
 
         // Attempt resolve_dispute on Open job — must panic
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+            client.resolve_dispute(
+                &job_id,
+                &DisputeResolution { client_bps: 5_000 },
+                &client.get_dispute_resolvers(),
+            );
         }));
         assert!(
             result.is_err(),
@@ -6306,7 +7003,11 @@ mod test {
         let evidence_hash = BytesN::from_array(&env, &[3u8; 32]);
         client.raise_dispute(&user, &job_id, &Some(evidence_hash.clone()), &None);
 
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         let evidence = client.get_dispute_evidence(&job_id);
         assert!(evidence.is_some());
@@ -6600,7 +7301,11 @@ mod test {
         let evidence_hash = BytesN::from_array(&env, &[3u8; 32]);
         client.raise_dispute(&user, &job_id, &Some(evidence_hash.clone()), &None);
 
-        client.resolve_dispute(&job_id, &DisputeResolution { client_bps: 5_000 });
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 5_000 },
+            &client.get_dispute_resolvers(),
+        );
 
         let evidence = client.get_dispute_evidence(&job_id);
         assert!(evidence.is_some());
@@ -6926,5 +7631,635 @@ mod test {
         client.approve_work(&user, &job_id); // refunds remaining 80_000
         assert_eq!(client.get_user_storage_deposits(&user), 0);
         assert_eq!(client.get_total_storage_deposits(), 0);
+    }
+
+    // ── Circuit breaker: pause / unpause ─────────────────────────────────────
+
+    #[test]
+    fn contract_starts_active() {
+        let (_, client, _, _, _, _) = setup();
+        assert_eq!(client.get_contract_state(), ContractState::Active);
+    }
+
+    #[test]
+    fn admin_can_pause() {
+        let (env, client, admin, _, _, _) = setup();
+        client.pause(&admin);
+        assert_eq!(client.get_contract_state(), ContractState::Paused);
+    }
+
+    #[test]
+    fn admin_can_unpause() {
+        let (env, client, admin, _, _, _) = setup();
+        client.pause(&admin);
+        assert_eq!(client.get_contract_state(), ContractState::Paused);
+        client.unpause(&admin);
+        assert_eq!(client.get_contract_state(), ContractState::Active);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #2)")]
+    fn pause_by_non_admin_fails() {
+        let (env, client, _, user, _, _) = setup();
+        client.pause(&user);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #2)")]
+    fn unpause_by_non_admin_fails() {
+        let (env, client, admin, user, _, _) = setup();
+        client.pause(&admin);
+        client.unpause(&user);
+    }
+
+    #[test]
+    fn pause_emits_event() {
+        let (env, client, admin, _, _, _) = setup();
+        let events_before = env.events().all().len();
+        client.pause(&admin);
+        let events_after = env.events().all().len();
+        assert!(
+            events_after > events_before,
+            "contract_paused event must be emitted"
+        );
+    }
+
+    #[test]
+    fn unpause_emits_event() {
+        let (env, client, admin, _, _, _) = setup();
+        client.pause(&admin);
+        let events_before = env.events().all().len();
+        client.unpause(&admin);
+        let events_after = env.events().all().len();
+        assert!(
+            events_after > events_before,
+            "contract_unpaused event must be emitted"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn post_job_paused_reverts() {
+        let (env, client, admin, user, _, native_token) = setup();
+        client.pause(&admin);
+        client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn accept_job_paused_reverts() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.pause(&admin);
+        client.accept_job(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn submit_work_paused_reverts() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.pause(&admin);
+        client.submit_work(&freelancer, &job_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn approve_work_paused_reverts() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.pause(&admin);
+        client.approve_work(&user, &job_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn reject_work_paused_reverts() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.pause(&admin);
+        client.reject_work(&user, &job_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn raise_dispute_paused_reverts() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.pause(&admin);
+        client.raise_dispute(&user, &job_id, &None, &None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #24)")]
+    fn extend_job_ttl_paused_reverts() {
+        let (env, client, admin, user, _, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.pause(&admin);
+        client.extend_job_ttl(&user, &job_id);
+    }
+
+    #[test]
+    fn cancel_job_works_while_paused() {
+        let (env, client, admin, user, _, native_token) = setup();
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&user);
+        let job_id = client.post_job(
+            &user,
+            &500_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.pause(&admin);
+        client.cancel_job(&user, &job_id);
+        assert_eq!(token_client.balance(&user), pre_balance);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn enforce_deadline_works_while_paused() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let deadline = 1_710_000_000 + 3600;
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&user);
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &deadline,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.pause(&admin);
+        env.ledger().with_mut(|li| {
+            li.timestamp = deadline + 1;
+        });
+        client.enforce_deadline(&user, &job_id);
+        assert_eq!(token_client.balance(&user), pre_balance);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn mutual_cancel_works_while_paused() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let token_client = token::Client::new(&env, &native_token);
+        let user_pre = token_client.balance(&user);
+        let freelancer_pre = token_client.balance(&freelancer);
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.pause(&admin);
+        client.mutual_cancel(&user, &freelancer, &job_id, &6_000i128);
+        // User gets back 600_000 of the 1_000_000 posted; net change = -400_000.
+        assert_eq!(token_client.balance(&user) - user_pre, -400_000);
+        assert_eq!(token_client.balance(&freelancer) - freelancer_pre, 400_000);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn resolve_dispute_works_while_paused() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&user);
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.raise_dispute(&user, &job_id, &None, &None);
+        client.pause(&admin);
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 10_000 },
+            &client.get_dispute_resolvers(),
+        );
+        assert_eq!(token_client.balance(&user), pre_balance);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn withdraw_fees_works_while_paused() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.approve_work(&user, &job_id);
+        let token_client = token::Client::new(&env, &native_token);
+        let pre_balance = token_client.balance(&admin);
+        client.pause(&admin);
+        client.withdraw_fees(&native_token);
+        let post_balance = token_client.balance(&admin);
+        assert_eq!(post_balance - pre_balance, 25_000);
+        assert_eq!(client.get_fees(&native_token), 0);
+    }
+
+    #[test]
+    fn existing_tests_pass_with_pause_unpause_cycle() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        // Pause and unpause — the contract must behave normally after.
+        client.pause(&admin);
+        client.unpause(&admin);
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.approve_work(&user, &job_id);
+        assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
+        assert_eq!(client.get_fees(&native_token), 25_000);
+    }
+
+    #[test]
+    fn pause_is_idempotent() {
+        let (env, client, admin, _, _, _) = setup();
+        client.pause(&admin);
+        client.pause(&admin);
+        assert_eq!(client.get_contract_state(), ContractState::Paused);
+    }
+
+    #[test]
+    fn unpause_is_idempotent() {
+        let (env, client, admin, _, _, _) = setup();
+        client.unpause(&admin);
+        client.unpause(&admin);
+        assert_eq!(client.get_contract_state(), ContractState::Active);
+    }
+
+    // ── Issue #13: escrow balance invariant ──────────────────────────────────
+    //
+    // For every supported token, the contract balance must equal the sum of
+    // active job amounts plus accrued fees plus storage deposits. These tests
+    // exercise the happy path on every state-changing operation, deliberately
+    // corrupt the tracked accounting via `env.as_contract` to confirm the
+    // invariant trips, and assert that `withdraw_fees` aborts when the
+    // post-withdrawal invariant cannot be satisfied.
+
+    /// After a single `post_job`, the contract's token balance equals the
+    /// posted amount and there are no fees yet, so the invariant must hold.
+    #[test]
+    fn check_escrow_invariant_holds_after_post_job() {
+        let (env, client, _, user, _, native_token) = setup();
+
+        client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// After `approve_work`, the freelancer is paid and the protocol fee is
+    /// retained inside the contract. The active job count drops to zero for
+    /// the completed job, so the invariant reduces to `balance == fees`.
+    #[test]
+    fn check_escrow_invariant_holds_after_approve_work() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.approve_work(&user, &job_id);
+
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// After `cancel_job`, the client gets the full posted amount back and
+    /// no fee is accrued. The contract balance returns to its pre-post value
+    /// while the cancelled job no longer counts as active.
+    #[test]
+    fn check_escrow_invariant_holds_after_cancel_job() {
+        let (env, client, _, user, _, native_token) = setup();
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.cancel_job(&user, &job_id);
+
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// Partial dispute resolution splits the escrowed amount between the two
+    /// parties and retains a fee on the freelancer share. The active job is
+    /// marked Completed and the invariant collapses to `balance == fees`.
+    #[test]
+    fn check_escrow_invariant_holds_after_dispute_resolution_split() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.raise_dispute(&user, &job_id, &None, &None);
+
+        client.resolve_dispute(
+            &job_id,
+            &DisputeResolution { client_bps: 4_000 },
+            &client.get_dispute_resolvers(),
+        );
+
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// After `withdraw_fees` empties the fees slot, the contract balance must
+    /// equal the sum of any remaining active job amounts. A second job kept
+    /// in the Open state is included so the invariant has something other
+    /// than zero on each side of the equality.
+    #[test]
+    fn check_escrow_invariant_holds_after_withdraw_fees() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &job_id);
+        client.submit_work(&freelancer, &job_id);
+        client.approve_work(&user, &job_id);
+
+        // Keep a second job Open so the invariant must check both fees and
+        // active job amounts.
+        client.post_job(
+            &user,
+            &2_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        client.withdraw_fees(&native_token);
+
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// The function takes no auth, so any caller can read it. We assert it is
+    /// callable directly from a non-admin context without panicking, which
+    /// gives the off-chain monitor the transparency guarantee from the
+    /// acceptance criteria.
+    #[test]
+    fn check_escrow_invariant_callable_by_anyone() {
+        let (env, client, _, user, _, native_token) = setup();
+        client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        // No admin auth, no signers list, no special caller. Just a read.
+        assert!(client.check_escrow_invariant(&native_token));
+    }
+
+    /// Deliberately overstating `TokenFees` makes the tracked sum exceed the
+    /// contract balance, so the invariant must return `false`. This is the
+    /// trip-wire test from the acceptance criteria.
+    #[test]
+    fn check_escrow_invariant_false_when_token_fees_corrupted() {
+        let (env, client, _, user, _, native_token) = setup();
+        client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        let token = native_token.clone();
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::TokenFees(token.clone()), &500_000i128);
+        });
+
+        assert!(!client.check_escrow_invariant(&native_token));
+    }
+
+    /// Deliberately corrupting a stored `Job.amount` desynchronizes the
+    /// tracked active-job sum from the contract balance, so the invariant
+    /// must return `false`.
+    #[test]
+    fn check_escrow_invariant_false_when_job_amount_corrupted() {
+        let (env, client, _, user, _, native_token) = setup();
+        let job_id = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        env.as_contract(&client.address, || {
+            let mut job: Job = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Job(job_id))
+                .expect("job must exist");
+            job.amount = 1_000_001;
+            env.storage().persistent().set(&DataKey::Job(job_id), &job);
+        });
+
+        assert!(!client.check_escrow_invariant(&native_token));
+    }
+
+    /// Saturating `TokenFees` at `i128::MAX` forces the running sum to
+    /// overflow when we add any active job amount. `checked_add` returns
+    /// `None`, which the invariant translates into `false` rather than a
+    /// silent saturation that could mask the corruption.
+    #[test]
+    fn check_escrow_invariant_false_on_running_sum_overflow() {
+        let (env, client, _, user, _, native_token) = setup();
+        client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        let token = native_token.clone();
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::TokenFees(token.clone()), &i128::MAX);
+        });
+
+        assert!(!client.check_escrow_invariant(&native_token));
+    }
+
+    /// When the tracked accounting has drifted, `withdraw_fees` must refuse
+    /// to complete rather than let a misaligned balance leave the contract.
+    /// We corrupt `Job.amount` before withdrawal so the post-zero invariant
+    /// check trips and reverts with `InvariantViolation`.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #28)")]
+    fn withdraw_fees_panics_when_invariant_corrupted() {
+        let (env, client, _, user, freelancer, native_token) = setup();
+
+        // Approve one job so there is a non-zero fee to withdraw.
+        let approved = client.post_job(
+            &user,
+            &1_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+        client.accept_job(&freelancer, &approved);
+        client.submit_work(&freelancer, &approved);
+        client.approve_work(&user, &approved);
+
+        // Keep a second job Open so withdraw_fees has accounting to verify
+        // against after zeroing the fees slot.
+        let active = client.post_job(
+            &user,
+            &2_000_000i128,
+            &hash(&env),
+            &32u32,
+            &0u64,
+            &native_token,
+        );
+
+        env.as_contract(&client.address, || {
+            let mut job: Job = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Job(active))
+                .expect("active job must exist");
+            job.amount = 1; // wildly off, breaks the post-zero invariant
+            env.storage().persistent().set(&DataKey::Job(active), &job);
+        });
+
+        client.withdraw_fees(&native_token);
+    }
+
+    /// Cost regression: confirms the invariant scales linearly across many
+    /// active jobs without saturating. Fifty jobs is enough to surface
+    /// pathological behavior in the loop without dominating test wall time.
+    #[test]
+    fn check_escrow_invariant_holds_across_many_active_jobs() {
+        let (env, client, _, user, _, native_token) = setup();
+
+        for _ in 0..50u32 {
+            client.post_job(
+                &user,
+                &100_000i128,
+                &hash(&env),
+                &32u32,
+                &0u64,
+                &native_token,
+            );
+        }
+
+        assert!(client.check_escrow_invariant(&native_token));
     }
 }

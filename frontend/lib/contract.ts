@@ -143,10 +143,15 @@ export async function raiseDispute(
   return callContract(requireContractId(), "raise_dispute", args);
 }
 
-export async function resolveDispute(jobId: string, winner: string) {
+export async function resolveDispute(jobId: string, clientBps: number) {
   return callContract(requireContractId(), "resolve_dispute", [
     nativeToScVal(jobId, { type: "u64" }),
-    nativeToScVal(winner, { type: "address" }),
+    xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("client_bps"),
+        val: nativeToScVal(clientBps, { type: "u32" }),
+      }),
+    ]),
   ]);
 }
 
@@ -232,7 +237,63 @@ export async function getJobCount(): Promise<number> {
   return Number(response.data ?? 0);
 }
 
-// ── Storage cost management (issue #15) ────────────────────────────────────────
+// ── Batched / user-scoped job queries ──────────────────────────────────────────
+
+/** Fetch jobs in a batch (uses get_jobs_batch contract function). */
+export async function getJobsBatch(start: number, limit: number): Promise<Job[]> {
+  const response = await callContract(
+    requireContractId(),
+    "get_jobs_batch",
+    [
+      nativeToScVal(start, { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ],
+    { readOnly: true },
+  );
+  return (response.data as Job[]) ?? [];
+}
+
+/** Fetch jobs where the given address is the client (uses get_client_jobs). */
+export async function getClientJobs(
+  client: string,
+  start: number,
+  limit: number,
+): Promise<Array<{ id: number; job: Job }>> {
+  const response = await callContract(
+    requireContractId(),
+    "get_client_jobs",
+    [
+      nativeToScVal(client, { type: "address" }),
+      nativeToScVal(start, { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ],
+    { readOnly: true },
+  );
+  const raw = (response.data as Array<[number | bigint, Job]>) ?? [];
+  return raw.map(([id, job]) => ({ id: Number(id), job }));
+}
+
+/** Fetch jobs where the given address is the freelancer (uses get_freelancer_jobs). */
+export async function getFreelancerJobs(
+  freelancer: string,
+  start: number,
+  limit: number,
+): Promise<Array<{ id: number; job: Job }>> {
+  const response = await callContract(
+    requireContractId(),
+    "get_freelancer_jobs",
+    [
+      nativeToScVal(freelancer, { type: "address" }),
+      nativeToScVal(start, { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ],
+    { readOnly: true },
+  );
+  const raw = (response.data as Array<[number | bigint, Job]>) ?? [];
+  return raw.map(([id, job]) => ({ id: Number(id), job }));
+}
+
+// ── Storage cost management ────────────────────────────────────────────────────
 
 /** Per-job storage deposit rate in stroops. 0 means deposits are disabled. */
 export async function getStorageDepositRate(): Promise<number> {
@@ -394,4 +455,28 @@ export async function getProposalsCount(): Promise<number> {
     { readOnly: true },
   );
   return Number(response.data ?? 0);
+}
+
+// ── Circuit breaker: pause / unpause ───────────────────────────────────────────
+
+export async function pauseContract(caller: string) {
+  return callContract(requireContractId(), "pause", [
+    nativeToScVal(caller, { type: "address" }),
+  ]);
+}
+
+export async function unpauseContract(caller: string) {
+  return callContract(requireContractId(), "unpause", [
+    nativeToScVal(caller, { type: "address" }),
+  ]);
+}
+
+export async function getContractState(): Promise<string> {
+  const response = await callContract(
+    requireContractId(),
+    "get_contract_state",
+    [],
+    { readOnly: true },
+  );
+  return String(response.data ?? "Active");
 }

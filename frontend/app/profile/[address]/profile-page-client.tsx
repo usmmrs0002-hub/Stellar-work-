@@ -2,7 +2,7 @@
 
 import ErrorBanner from "@/components/ErrorBanner";
 import StatusPill from "@/components/StatusPill";
-import { getJob, getJobCount } from "@/lib/contract";
+import { getClientJobs, getFreelancerJobs } from "@/lib/contract";
 import { toXlm } from "@/lib/format";
 import type { Job } from "@/lib/types";
 import { useWallet } from "@/lib/wallet-context";
@@ -33,14 +33,23 @@ export default function ProfilePageClient({ address }: { address: string }) {
     setLoading(true);
     setError(null);
     try {
-      const count = await getJobCount();
+      const MAX_SCAN = 2_147_483_647;
+      const [clientJobs, freelancerJobs] = await Promise.all([
+        getClientJobs(address, 1, MAX_SCAN),
+        getFreelancerJobs(address, 1, MAX_SCAN),
+      ]);
+
+      const seen = new Set<number>();
       const fetched: ProfileJob[] = [];
-      for (let id = 1; id <= count; id += 1) {
-        const job = await getJob(String(id));
-        if (!job) continue;
-        if (job.client === address) {
+      for (const { id, job } of clientJobs) {
+        if (!seen.has(id)) {
+          seen.add(id);
           fetched.push({ id, job, role: "client" });
-        } else if (job.freelancer === address) {
+        }
+      }
+      for (const { id, job } of freelancerJobs) {
+        if (!seen.has(id)) {
+          seen.add(id);
           fetched.push({ id, job, role: "freelancer" });
         }
       }

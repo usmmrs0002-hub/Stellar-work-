@@ -150,7 +150,12 @@ export async function callContract(
       const status = await server.getTransaction(sent.hash);
 
       if (status.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-        return { status: "SUCCESS", hash: sent.hash };
+        return {
+          status: "SUCCESS",
+          hash: sent.hash,
+          data: status.returnValue ? scValToNative(status.returnValue) : undefined,
+          resultMetaXdr: status.resultMetaXdr?.toXDR?.("base64"),
+        };
       }
 
       if (status.status === rpc.Api.GetTransactionStatus.FAILED) {
@@ -158,6 +163,7 @@ export async function callContract(
           status: "ERROR",
           hash: sent.hash,
           errorResult: "Transaction failed.",
+          resultMetaXdr: status.resultMetaXdr?.toXDR?.("base64"),
         };
       }
     }
