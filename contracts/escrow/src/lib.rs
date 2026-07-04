@@ -734,16 +734,6 @@ impl EscrowContract {
         );
     }
 
-    pub fn update_fee(e: Env, new_fee_bps: i128) {
-        let admin = load_admin(&e);
-        admin.require_auth();
-        if new_fee_bps > MAX_FEE_BPS {
-            panic_with_error!(&e, Error::FeeTooHigh);
-        }
-        e.storage().instance().set(&DataKey::FeeBps, &new_fee_bps);
-        bump_instance_ttl(&e);
-    }
-
     pub fn get_fee_bps(e: Env) -> i128 {
         get_fee_bps_storage(&e)
     }
@@ -2778,9 +2768,9 @@ mod test {
     }
 
     #[test]
-    fn freelancer_enforcement_with_zero_fee() {
-        let (env, client, _, user, freelancer, native_token) = setup();
-        client.update_fee(&0i128);
+    fn freelancer_enforcement_with_custom_fee() {
+        let (env, client, admin, user, freelancer, native_token) = setup();
+        client.update_fee_bps(&admin, &100i128);
         let deadline = 1_710_000_000 + 3600;
         let token_client = token::Client::new(&env, &native_token);
         let pre_balance = token_client.balance(&freelancer);
@@ -2801,9 +2791,9 @@ mod test {
 
         client.enforce_deadline(&freelancer, &job_id);
 
-        // 0% fee → full payout
-        assert_eq!(token_client.balance(&freelancer) - pre_balance, 1_000_000);
-        assert_eq!(client.get_fees(&native_token), 0);
+        // 1% fee (100 bps): 1_000_000 * 100 / 10_000 = 10_000
+        assert_eq!(token_client.balance(&freelancer) - pre_balance, 990_000);
+        assert_eq!(client.get_fees(&native_token), 10_000);
         assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
     }
 
@@ -3255,34 +3245,6 @@ mod test {
         assert_eq!(client.get_fee_bps(), 250);
     }
 
-    #[test]
-    fn admin_can_update_fee() {
-        let (_, client, _, _, _, _) = setup();
-        client.update_fee(&500i128);
-        assert_eq!(client.get_fee_bps(), 500);
-    }
-
-    #[test]
-    fn update_fee_to_zero_allowed() {
-        let (_, client, _, _, _, _) = setup();
-        client.update_fee(&0i128);
-        assert_eq!(client.get_fee_bps(), 0);
-    }
-
-    #[test]
-    fn update_fee_to_max_allowed() {
-        let (_, client, _, _, _, _) = setup();
-        client.update_fee(&1_000i128);
-        assert_eq!(client.get_fee_bps(), 1_000);
-    }
-
-    #[test]
-    #[should_panic(expected = "Error(Contract, #9)")]
-    fn update_fee_above_max_rejected() {
-        let (_, client, _, _, _, _) = setup();
-        client.update_fee(&1_001i128);
-    }
-
     // ── resolve_dispute new tests ────────────────────────────────────────────
 
     #[test]
@@ -3721,9 +3683,9 @@ mod test {
 
     #[test]
     fn approve_work_uses_updated_fee() {
-        let (env, client, _, user, freelancer, native_token) = setup();
+        let (env, client, admin, user, freelancer, native_token) = setup();
         // set fee to 5% (500 bps)
-        client.update_fee(&500i128);
+        client.update_fee_bps(&admin, &500i128);
 
         let job_id = client.post_job(
             &user,
