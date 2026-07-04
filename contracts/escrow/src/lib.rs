@@ -489,19 +489,15 @@ impl EscrowContract {
 
             refund_storage_deposit(&e, job_id, &job.token, &job.client);
 
-            e.events().publish(
-                (Symbol::new(&e, "deadline_enforced"),),
-                (job_id, caller),
-            );
+            e.events()
+                .publish((Symbol::new(&e, "deadline_enforced"),), (job_id, caller));
         } else if job.freelancer == Option::Some(caller.clone()) {
-            if job.status != JobStatus::InProgress && job.status != JobStatus::SubmittedForReview
-            {
+            if job.status != JobStatus::InProgress && job.status != JobStatus::SubmittedForReview {
                 panic_with_error!(&e, Error::InvalidStatus);
             }
 
             let freelancer = caller;
-            let fee =
-                checked_mul_div(&e, job.amount, get_fee_bps_storage(&e), BPS_DENOMINATOR);
+            let fee = checked_mul_div(&e, job.amount, get_fee_bps_storage(&e), BPS_DENOMINATOR);
             let payout = checked_sub(&e, job.amount, fee);
             let current_fees = get_token_fees(&e, &job.token);
             let updated_fees = checked_add(&e, current_fees, fee);
@@ -2505,7 +2501,10 @@ mod test {
         );
         client.accept_job(&freelancer, &job_id);
         client.submit_work(&freelancer, &job_id);
-        assert_eq!(client.get_job(&job_id).status, JobStatus::SubmittedForReview);
+        assert_eq!(
+            client.get_job(&job_id).status,
+            JobStatus::SubmittedForReview
+        );
 
         env.ledger().with_mut(|li| {
             li.timestamp = deadline + 1;
@@ -2610,7 +2609,10 @@ mod test {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.enforce_deadline(&freelancer, &job_id);
         }));
-        assert!(result.is_err(), "freelancer enforcement after client must fail");
+        assert!(
+            result.is_err(),
+            "freelancer enforcement after client must fail"
+        );
     }
 
     #[test]
@@ -2643,7 +2645,10 @@ mod test {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.enforce_deadline(&user, &job_id);
         }));
-        assert!(result.is_err(), "client enforcement after freelancer must fail");
+        assert!(
+            result.is_err(),
+            "client enforcement after freelancer must fail"
+        );
     }
 
     #[test]
@@ -2766,7 +2771,10 @@ mod test {
         let post_len = env.events().all().len();
 
         // At minimum: fn_call, transfer, fn_return, deadline_claimed = 4 new events
-        assert!(post_len > pre_len, "freelancer enforcement must emit events");
+        assert!(
+            post_len > pre_len,
+            "freelancer enforcement must emit events"
+        );
     }
 
     #[test]
@@ -2794,10 +2802,7 @@ mod test {
         client.enforce_deadline(&freelancer, &job_id);
 
         // 0% fee → full payout
-        assert_eq!(
-            token_client.balance(&freelancer) - pre_balance,
-            1_000_000
-        );
+        assert_eq!(token_client.balance(&freelancer) - pre_balance, 1_000_000);
         assert_eq!(client.get_fees(&native_token), 0);
         assert_eq!(client.get_job(&job_id).status, JobStatus::Completed);
     }
