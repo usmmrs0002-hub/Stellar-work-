@@ -5,7 +5,7 @@ import InfoTooltip from "@/components/InfoTooltip";
 import LoadingState from "@/components/LoadingState";
 import { useToast } from "@/components/ToastProvider";
 import StatusPill from "@/components/StatusPill";
-import { acceptJob, approveWork, cancelJob, extendJobTtl, getJob, submitWork } from "@/lib/contract";
+import { acceptJob, approveWork, cancelJob, enforceDeadline, extendJobTtl, getJob, submitWork } from "@/lib/contract";
 import { formatDeadline, toXlm } from "@/lib/format";
 import { getExplorerTxUrl } from "@/lib/stellar";
 import { resolveDescription } from "@/lib/storage";
@@ -104,7 +104,16 @@ export default function JobDetailPage() {
   const canSubmit = Boolean(isFreelancer && job?.status === "InProgress");
   const canApprove = Boolean(isClient && job?.status === "SubmittedForReview");
   const canCancel = Boolean(isClient && job?.status === "Open");
-  const hasPrimaryActions = canAccept || canSubmit || canApprove || canCancel;
+  const deadlineNum = job ? Number(job.deadline) : 0;
+  const deadlinePassed = deadlineNum > 0 && deadlineNum < Math.floor(Date.now() / 1000);
+  const canClaimDeadline = Boolean(
+    isFreelancer &&
+      job &&
+      (job.status === "InProgress" || job.status === "SubmittedForReview") &&
+      job.deadline !== "0" &&
+      deadlinePassed,
+  );
+  const hasPrimaryActions = canAccept || canSubmit || canApprove || canCancel || canClaimDeadline;
 
   async function handleAction(
     action: () => Promise<{ hash?: string }>,
@@ -340,6 +349,22 @@ export default function JobDetailPage() {
                   aria-busy={loading}
                 >
                   <span className="block truncate">{loading ? "Processing..." : "Approve Work"}</span>
+                </button>
+              )}
+
+              {canClaimDeadline && (
+                <button
+                  className="min-w-0 flex-1 rounded-md border border-amber-500 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400 sm:flex-none sm:max-w-56 sm:py-2"
+                  onClick={() =>
+                    handleAction(
+                      () => enforceDeadline(wallet!, id),
+                      "Deadline claimed — payment released to you.",
+                    )
+                  }
+                  disabled={loading}
+                  aria-busy={loading}
+                >
+                  <span className="block truncate">{loading ? "Processing..." : "Claim after Deadline"}</span>
                 </button>
               )}
 
