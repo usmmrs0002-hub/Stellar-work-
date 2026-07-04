@@ -43,10 +43,11 @@ export default function PostJobPage() {
     const trimmed = value.trim();
     const amountPattern = /^\d+(\.\d+)?$/;
     if (!amountPattern.test(trimmed)) return null;
-    const [, fractional = ""] = trimmed.split(".");
+    const [whole = "0", fractional = ""] = trimmed.split(".");
     if (fractional.length > 7) return null;
-    const [whole = "0"] = trimmed.split(".");
-    return `${whole}${fractional.padEnd(7, "0")}`;
+    const wholeStroops = BigInt(whole) * 10_000_000n;
+    const fractionalStroops = BigInt(fractional.padEnd(7, "0"));
+    return (wholeStroops + fractionalStroops).toString();
   };
 
   useEffect(() => {
